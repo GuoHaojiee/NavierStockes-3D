@@ -17,6 +17,13 @@
 #   node   (1 node, 2/4/8 GPUs): cuFFTXt (bin_gcc/ns_cufftxt, one process; NS_XT_THREADS=6 on 8 GPUs, 1 on 2/4),
 #                              cuFFTMp (bin_gcc/ns_cufftmp_multinode), heFFTe mgpu (bin_gpu_new/ns_heffte_mgpu); 512^3 1024^3
 #   multi  (1/2/4 nodes x 8 GPUs, bind_hca.sh): cuFFTMp, heFFTe multigpu (bin_gpu_new/ns_heffte_multigpu); 1024^3 2048^3
+#   AccFFT GPU (bin_gpu_new/ns_accfft_gpu, scripts/gpu/build_accfft_gpu.sh): NOT in the default GF_LIBS; add it with
+#     GF_LIBS (e.g. GF_LIBS="cufftmp heffte_mgpu accfft_gpu"). One rank per GPU (like heFFTe mgpu/multigpu), slab,
+#     NS_ACCFFT_PLAN=measure NS_ACCFFT_TMETHOD=auto (its defaults, set explicitly). Its grids follow the mode (single
+#     128 256 512, node 512 and 1024, multi 1024); a (grid, GPU count) whose FFT buffer per rank exceeds AccFFT's int
+#     limit, N*N*(N/2+1)*16 B / GPUs >= 2^31-1 (node 1024^3 on 2/4 GPUs, multi 2048^3 up to 32 GPUs), is
+#     not run: its CSV line has status LIBLIMIT and counts as OK for the exit code. Its time limit is 2 x the expected
+#     time below (every transpose goes through host memory).
 #   heFFTe mgpu / multigpu: NS_HEFFTE_LAYOUT=zslab NS_HEFFTE_ALGO=p2p_plined NS_HEFFTE_REORDER=0 (the solvers' defaults,
 #   set explicitly); gpu1: NS_HEFFTE_ALGO=alltoallv NS_HEFFTE_REORDER=0 (its defaults). Every NS_* variable coming from
 #   the submitting shell is removed inside the container before these are set; rank 0 prints GF_ENV (what the run got).
@@ -37,8 +44,10 @@
 #   commit,jobid,nodelist,mode,lib,grid,nodes,gpus,rep,step_s,fft_s,spectral_s,physical_s,gpu_mem_GB,energy,energy_ok,status,
 #   env,exit_code,retries,heffte_plan
 #   status: OK | OOM (out-of-memory message in the output) | TIMEOUT | FAILED-RUN | ERROR | NO-RESULT | MISMATCH (energy / L2)
+#           | LIBLIMIT (accfft_gpu only: not run, AccFFT int buffer limit; exit_code -)
 #   gpu_mem_GB: "GPU memory in use (max over ranks/GPUs, cudaMemGetInfo)"
-# Exit code: 0 all OK (OOM counts as OK for single 1024^3 and multi 2048^3 on 1 node, the expected ones), 2 a binary
+#   heffte_plan: the HEFFTE_PLAN line (heFFTe) or the ACCFFT_GPU_PLAN line (accfft_gpu) without its first word
+# Exit code: 0 all OK (OOM counts as OK for single 1024^3 and multi 2048^3 on 1 node, the expected ones; LIBLIMIT as OK), 2 a binary
 #   is missing (nothing run), 3 something else not OK.
 # Options: GF_REP (3), GF_GRIDS, GF_LIBS, GF_NGPU (node: "2 4 8"), GF_ENV (extra VAR=val for every run),
 #   GF_BIN_GCC (/work/build/bin_gcc), GF_BIN_NEW (/work/build/bin_gpu_new), GF_CSV.
@@ -77,24 +86,40 @@ eref() {
 }
 bin_of() {
     case $1 in cufft) echo $BG/ns_cufft;; cufftxt) echo $BG/ns_cufftxt;; cufftmp) echo $BG/ns_cufftmp_multinode;;
-               heffte_gpu1|heffte_mgpu|heffte_multigpu) echo $BN/ns_$1;; *) echo NONE;; esac
+               heffte_gpu1|heffte_mgpu|heffte_multigpu|accfft_gpu) echo $BN/ns_$1;; *) echo NONE;; esac
 }
 env_of() {   # <lib> <gpus>
     case $1 in
     cufftxt) [ $2 -ge 8 ] && echo NS_XT_THREADS=6 || echo NS_XT_THREADS=1 ;;
     heffte_gpu1) echo NS_HEFFTE_ALGO=alltoallv NS_HEFFTE_REORDER=0 ;;
     heffte_mgpu|heffte_multigpu) echo NS_HEFFTE_LAYOUT=zslab NS_HEFFTE_ALGO=p2p_plined NS_HEFFTE_REORDER=0 ;;
+    accfft_gpu) echo NS_ACCFFT_PLAN=measure NS_ACCFFT_TMETHOD=auto ;;
     *) echo "" ;;
     esac
 }
-gf_expected() {   # <grid> -> seconds per launch
-    case $1 in 64) echo 90;; 128|256) echo 120;; 512) echo 180;; 1024) echo 300;; *) echo 600;; esac
+gf_expected() {   # <grid> [lib] -> seconds per launch (accfft_gpu: 2 x, its transposes go through host memory)
+    local e
+    case $1 in 64) e=90;; 128|256) e=120;; 512) e=180;; 1024) e=300;; *) e=600;; esac
+    [ "${2:-}" = accfft_gpu ] && [ $1 != 64 ] && e=$((2 * e))
+    echo $e
+}
+# accfft_gpu grids per mode (the other libraries run every grid of GRIDS); dry runs 64^3 everywhere
+accfft_grid_ok() {   # <grid>
+    [ "$DRY" = dry ] && return 0
+    case $MODE in single) case $1 in 128|256|512) return 0;; esac ;;   # 1024^3 on one GPU: int limit (and memory)
+                  node) case $1 in 512|1024) return 0;; esac ;;
+                  multi) case $1 in 1024|2048) return 0;; esac ;; esac
+    return 1
+}
+# AccFFT keeps FFT buffer byte counts in int: N*N*(N/2+1)*16 bytes / ranks must stay below 2^31-1 (the solver's check)
+accfft_liblimit() {   # <grid> <gpus> -> 0 if over the limit
+    awk -v n=$1 -v g=$2 'BEGIN { exit !(n * n * (int(n / 2) + 1) * 16 / g >= 2147483647) }'
 }
 # out of memory: CUDA, cuFFT CUFFT_ALLOC_FAILED (code 2), heFFTe / C++ allocation, NVSHMEM heap
 OOMPAT="out of memory|cudaErrorMemoryAllocation|CUFFT_ALLOC_FAILED|: code 2$|bad_alloc|nvshmem.*(alloc|heap|memory)|NVSHMEM.*(alloc|heap|memory)"
-KEEP="^HEFFTE_PLAN|heFFTe layout|NS_XT_THREADS =|^GPUs:|GPU memory in use|Kinetic energy|L2 error|Avg per step|FFT \(incl|Spectral pointwise|Physical pointwise|^GF_ENV|[Ee]rror|out of memory|Abort|abort"
+KEEP="^HEFFTE_PLAN|heFFTe layout|^ACCFFT_GPU_PLAN|AccFFT GPU plan time|AccFFT internal buffers|NS_XT_THREADS =|^GPUs:|GPU memory in use|Kinetic energy|L2 error|Avg per step|FFT \(incl|Spectral pointwise|Physical pointwise|^GF_ENV|[Ee]rror|out of memory|Abort|abort"
 
-for l in $LIBS; do [ "$(bin_of $l)" = NONE ] && { echo "ERROR: library '$l' (cufft heffte_gpu1 cufftxt cufftmp heffte_mgpu heffte_multigpu)"; exit 1; }; done
+for l in $LIBS; do [ "$(bin_of $l)" = NONE ] && { echo "ERROR: library '$l' (cufft heffte_gpu1 cufftxt cufftmp heffte_mgpu heffte_multigpu accfft_gpu)"; exit 1; }; done
 for g in $GRIDS; do [[ $g =~ ^[0-9]+$ ]] || { echo "ERROR: grid '$g'"; exit 1; }; done
 COMMIT=$(git -C $SCR/src/NavierStockes-3D log -1 --format=%h 2>/dev/null || echo unknown)
 NODELIST=$(echo "${SLURM_JOB_NODELIST:-?}" | tr ',' ';')
@@ -143,7 +168,13 @@ X() {
     bin=$(bin_of $lib); envs="$(env_of $lib $g)${GF_ENV:+ $GF_ENV}"; envs=${envs# }
     nn=1; case $lib in cufft|heffte_gpu1|cufftxt) ;; *) nn=$(( (g + 7) / 8 ));; esac
     label="${lib}-${N}_g${g}_n${nn}_r${rep}"; raw=$TMP/$label.raw
-    tmo=$(awk -v e=$(gf_expected $N) -v f=$CTM_TIMEOUT_FACTOR 'BEGIN { t = f * e; print (t < 180 ? 180 : int(t)) }'); tl=$(( tmo / 60 + 2 ))
+    if [ $lib = accfft_gpu ] && accfft_liblimit $N $g; then
+        echo ">>> [$(date +%H:%M:%S)] $label not run: AccFFT int limit ($(awk -v n=$N -v g=$g 'BEGIN { printf "%.0f", n * n * (int(n / 2) + 1) * 16 / g / 1048576 }') MB of FFT buffer per rank > 2048 MB)"
+        echo "$COMMIT,${SLURM_JOB_ID:-local},$NODELIST,$MODE,$lib,$N,$nn,$g,$rep,,,,,,,noref,LIBLIMIT,$(echo "$envs" | tr ',' ';'),-,0," \
+            | tee -a "$CSV" | sed 's/^/CSV /'
+        echo; return
+    fi
+    tmo=$(awk -v e=$(gf_expected $N $lib) -v f=$CTM_TIMEOUT_FACTOR 'BEGIN { t = f * e; print (t < 180 ? 180 : int(t)) }'); tl=$(( tmo / 60 + 2 ))
     echo ">>> [$(date +%H:%M:%S)] $label $RMODE | limit=${tmo}s env: ${envs:-none} | $bin $N $N $N $DT 10 $RMODE"
     mn_run $label $raw $tmo gf_launch $lib $g $tl "$envs" $bin $N $N $N $DT 10 $RMODE
     grep -E "$KEEP" $raw | grep -v "^ *$" | awk '!seen[$0]++' | head -40
@@ -157,7 +188,7 @@ X() {
     spec=$(awk '/Spectral pointwise:/ {print $(NF-1); exit}' $raw)
     phys=$(awk '/Physical pointwise:/ {print $(NF-1); exit}' $raw)
     mem=$(grep -m1 "GPU memory in use" $raw | sed -E 's/.*: *([0-9.]+) GB of.*/\1/')
-    plan=$(grep -m1 "^HEFFTE_PLAN" $raw | cut -d' ' -f2- | tr ',' ';')
+    plan=$(grep -m1 -E "^(HEFFTE_PLAN|ACCFFT_GPU_PLAN)" $raw | cut -d' ' -f2- | tr ',' ';')
     st=$MN_STATUS
     if [ $st != OK ] && grep -qE "$OOMPAT" $raw; then st=OOM
     elif [ $st = OK ] && [ -z "$val" ]; then st=NO-RESULT
@@ -180,6 +211,7 @@ X() {
 for rep in $(seq $REP); do
     echo "=============== repetition $rep / $REP"
     for N in $GRIDS; do for g in $NG; do for lib in $LIBS; do
+        [ $lib = accfft_gpu ] && ! accfft_grid_ok $N && continue
         X $lib $N $g $rep
     done; done; done
 done

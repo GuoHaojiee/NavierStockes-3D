@@ -1,0 +1,34 @@
+--- a/src/transpose_gpu.cpp
++++ b/src/transpose_gpu.cpp
+@@ -957,6 +957,7 @@
+ 			}
+ 
+ 		}
++		MPI_Waitall(nprocs, s_request, MPI_STATUSES_IGNORE); // patch: the Isends were never completed; s_buf is reused by the next transpose
+ 		cudaDeviceSynchronize();
+ 	} else if (method == -13) {
+ 		int flag[nprocs], color[nprocs];
+@@ -1303,6 +1304,7 @@
+ 			}
+ 
+ 		}
++		MPI_Waitall(nprocs, s_request, MPI_STATUSES_IGNORE); // patch: the Isends were never completed; s_buf is reused by the next transpose
+ 		cudaDeviceSynchronize();
+ 	} else if (method == -13) {
+ 		int flag[nprocs], color[nprocs];
+@@ -2682,6 +2684,7 @@
+ 	}
+ 	//cudaMemcpy(r_buf_d, send_recv_cpu, T_plan->alloc_local, cudaMemcpyHostToDevice);
+ 	//cudaMemcpy(&r_buf_d[roffset_proc[procid]*howmany], &send_recv_d[soffset_proc[procid]*howmany],howmany*sizeof(T)*scount_proc[procid], cudaMemcpyDeviceToDevice);
++	MPI_Waitall(nprocs, s_request, MPI_STATUSES_IGNORE); // patch: the Isends were never completed; s_buf is reused by the next transpose
+ 	cudaDeviceSynchronize();
+ 	comm_time += MPI_Wtime();
+ 
+@@ -3502,6 +3505,7 @@
+ 		}
+ 
+ 	}
++	MPI_Waitall(nprocs, s_request, MPI_STATUSES_IGNORE); // patch: the Isends were never completed; s_buf is reused by the next transpose
+ 	cudaDeviceSynchronize();
+ 	comm_time += MPI_Wtime();
+ 
