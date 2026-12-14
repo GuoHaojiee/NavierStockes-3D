@@ -380,9 +380,16 @@ struct GpuPhaseTimer {
         if (n >= MAXEV) { overflow = true; return; }
         cudaEventRecord(ev[n], 0); ph[n] = (int)p; ++n;
     }
+    // Like mark(), but the time since the previous event is charged to no phase
+    // (diagnostics or extra work that must not show up in PH_*).
+    void skip() {
+        if (n >= MAXEV) { overflow = true; return; }
+        cudaEventRecord(ev[n], 0); ph[n] = -1; ++n;
+    }
     // Call after the step's final cudaDeviceSynchronize().
     void collect() {
         for (int i = 1; i < n; ++i) {
+            if (ph[i] < 0) continue;
             float ms = 0.f;
             cudaEventElapsedTime(&ms, ev[i - 1], ev[i]);
             acc[ph[i]] += 1e-3 * (double)ms;
