@@ -27,6 +27,29 @@
 //                         as the CPU solver's DT lines. Their time is excluded from the step time.
 // Any of --ic/--nu/--print-every (or --nyquist given explicitly) also prints the GPU_CONFIG line and
 // "FINAL t E eps" at the end.
+//
+// CFL time step (defaults keep the fixed-step behaviour):
+//   --cfl-mode off|measure|adaptive
+//        off (default): fixed dt from the command line, no maximum computed.
+//        measure : every step computes S = max_x sum_i |v_i|/h_i of u^n (RK stage 1, real space) and
+//                  tau_cfl = C/S, but steps with the fixed dt: same steps and work as off, the time
+//                  difference is the pure cost of the maximum.
+//        adaptive: tau_n = min(C/S, Cv/(nu*k2max), T_END - t_n) (k2max = (NX/2)^2+(NY/2)^2+(NZ/2)^2,
+//                  as the CPU solver); the last step lands on T_END; NSTEPS is a step cap; argv dt unused.
+//   --cfl <C> (0.9)   --cfl-visc <Cv> (2.785, the RK4 real-axis bound; the CPU solver's default
+//                  NS_CFL_VISC is 1.0, pass --cfl-visc 1.0 to match its runs)   --t-end <T> (adaptive only)
+//   --reduce-impl fused|cub|host (default fused)
+//        fused: the stage-1 cross-product kernel also reduces S (warp shuffles, one atomicMax per block
+//               on the bit pattern: non-negative doubles order like their bits); cleared every step.
+//        cub  : a separate cub::DeviceReduce::Max over a transform iterator (no temporary array).
+//        host : the three real velocity slabs are copied to pinned host memory and reduced on the CPU
+//               (one thread); measure mode only (the reference case for "copy the data off the card").
+//        Then 8 bytes device-to-host (fused, cub) and MPI_Allreduce(MAX) of one double.
+//        S is formed with __dmul_rn/__dadd_rn on the device (no FMA contraction), so all three agree bitwise.
+//   --warmup <W>       the first W steps are run but not timed (default 0)
+//   --step-stats 0|1   per-step timings (cudaEvent / MPI_Wtime) and the CFL_STATS line (on when cfl-mode != off)
+//   --microbench 0|1   bench mode only: after the run, kernel and MPI micro-benchmarks (CFL_MICRO line)
+// With --print-every K the DT line is "DT step t tau maxS tau_cfl E eps lim" ("-" where not computed).
 // Spectral layout (INPLACE_SHUFFLED, Y-slab): [gx 0..NX-1][local_y][kz 0..NZ/2], gy = y_offset + local_y,
 // kx = gx <= NX/2 ? gx : gx - NX (likewise ky), kz = 0..NZ/2: the Nyquist index is gx = NX/2,
 // gy = NY/2, kz = NZ/2 -- the same planes as in the CPU solver ([y_local][x][z] there).
@@ -73,12 +96,25 @@ constexpr int BLOCK = 256;
 
 // Options (see the header)
 enum { IC_POLY = 0, IC_TG = 1 };
+enum { CFL_OFF = 0, CFL_MEASURE = 1, CFL_ADAPTIVE = 2 };
+enum { RED_FUSED = 0, RED_CUB = 1, RED_HOST = 2 };
+static const char* cfl_mode_name(int m) { return m == CFL_OFF ? "off" : m == CFL_MEASURE ? "measure" : "adaptive"; }
+static const char* red_name(int r) { return r == RED_FUSED ? "fused" : r == RED_CUB ? "cub" : "host"; }
 struct Opts {
     bool nyq0 = true;         // --nyquist zero (default) | keep
     int  ic = IC_POLY;        // --ic
     double nu = 1.0;          // --nu
     long print_every = 0;     // --print-every
     bool ext_out = false;     // any new option given: GPU_CONFIG and FINAL lines
+    int  cfl_mode = CFL_OFF;  // --cfl-mode
+    int  red = RED_FUSED;     // --reduce-impl
+    double C = 0.9;           // --cfl
+    double Cv = 2.785;        // --cfl-visc
+    double t_end = 0.0;       // --t-end
+    bool t_end_given = false;
+    long warmup = 0;          // --warmup
+    bool step_stats = false;  // --step-stats
+    bool microbench = false;  // --microbench
 };
 static Opts g_opt;
 
@@ -218,6 +254,53 @@ __global__ void kernel_cross_product(const double* V1, const double* V2, const d
     rot3[pidx] = v1*w2 - v2*w1;
 }
 
+// sum_i |v_i|/h_i, rounded the same way on host and device (no FMA contraction on the device;
+// the host compiler targets x86-64 without FMA unless -march says otherwise).
+__host__ __device__ inline double cfl_sum(double u, double v, double w, double ix, double iy, double iz) {
+#ifdef __CUDA_ARCH__
+    return __dadd_rn(__dadd_rn(__dmul_rn(fabs(u), ix), __dmul_rn(fabs(v), iy)), __dmul_rn(fabs(w), iz));
+#else
+    return (fabs(u) * ix + fabs(v) * iy) + fabs(w) * iz;
+#endif
+}
+// max that propagates NaN (a blow-up must not be swallowed by the reduction)
+__host__ __device__ inline double max_nan(double a, double b) { return (b > a || b != b) ? b : a; }
+
+// Stage-1 cross product with the CFL maximum (--reduce-impl fused). The cross product itself is the
+// same arithmetic as kernel_cross_product; S of every point is reduced in the block (warp shuffles,
+// then one warp over the per-warp results) and one atomicMax per block goes to *gmax (bit pattern
+// of a non-negative double; NaN bits sort above +inf, so NaN wins).
+__global__ void kernel_cross_product_cfl(const double* V1, const double* V2, const double* V3,
+                                          double* rot1, double* rot2, double* rot3,
+                                          int nx_local, double ix, double iy, double iz,
+                                          unsigned long long* gmax) {
+    long long nr_local = (long long)nx_local * d_NY * d_NZ;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    double S = 0.0;
+    if (idx < nr_local) {
+        int k = (int)(idx % d_NZ);
+        int j = (int)((idx / d_NZ) % d_NY);
+        int lx = (int)(idx / ((long long)d_NY * d_NZ));
+        long long pidx = (long long)lx * d_NY * 2*d_NZC + (long long)j * 2*d_NZC + k;
+        double v1 = V1[pidx], v2 = V2[pidx], v3 = V3[pidx];
+        double w1 = rot1[pidx], w2 = rot2[pidx], w3 = rot3[pidx];
+        rot1[pidx] = v2*w3 - v3*w2;
+        rot2[pidx] = v3*w1 - v1*w3;
+        rot3[pidx] = v1*w2 - v2*w1;
+        S = cfl_sum(v1, v2, v3, ix, iy, iz);
+    }
+    for (int o = 16; o > 0; o >>= 1) S = max_nan(S, __shfl_down_sync(0xffffffffu, S, o));
+    __shared__ double wmax[BLOCK / 32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) wmax[wid] = S;
+    __syncthreads();
+    if (wid == 0) {
+        S = (lane < BLOCK / 32) ? wmax[lane] : 0.0;
+        for (int o = 16; o > 0; o >>= 1) S = max_nan(S, __shfl_down_sync(0xffffffffu, S, o));
+        if (lane == 0) atomicMax(gmax, (unsigned long long)__double_as_longlong(S));
+    }
+}
+
 __global__ void kernel_error_sq(const double* V1, const double* V2, const double* V3,
                                   double* scratch, int nx_local, int x_offset, double t) {
     long long nr_local = (long long)nx_local * d_NY * d_NZ;
@@ -266,6 +349,20 @@ struct SqNorm3 {
     }
 };
 typedef thrust::transform_iterator<SqNorm3, thrust::counting_iterator<long long>> SqIter;
+// S = sum_i |v_i|/h_i at a real point, read in place (--reduce-impl cub)
+struct CflSum3 {
+    const double *a, *b, *c;
+    int ny, nz, nzc;
+    double ix, iy, iz;
+    __device__ double operator()(long long idx) const {
+        long long p = real_pidx(idx, ny, nz, nzc);
+        return cfl_sum(a[p], b[p], c[p], ix, iy, iz);
+    }
+};
+struct MaxNaN {
+    __device__ double operator()(double a, double b) const { return max_nan(a, b); }
+};
+typedef thrust::transform_iterator<CflSum3, thrust::counting_iterator<long long>> CflIter;
 
 // Device-wide reductions with temporary storage allocated once (cub::DeviceReduce)
 struct Reducer {
@@ -275,9 +372,12 @@ struct Reducer {
     void init(long long n) {
         SqNorm3 f{nullptr, nullptr, nullptr, 1, 1, 1};
         SqIter it(thrust::counting_iterator<long long>(0), f);
-        size_t b = 0;
+        size_t b = 0, bm = 0;
         CUDA_CHECK(cub::DeviceReduce::Sum(nullptr, b, it, (double*)nullptr, n));
-        tmp_bytes = std::max<size_t>(b, 1);
+        CflSum3 g{nullptr, nullptr, nullptr, 1, 1, 1, 0.0, 0.0, 0.0};
+        CflIter ci(thrust::counting_iterator<long long>(0), g);
+        CUDA_CHECK(cub::DeviceReduce::Reduce(nullptr, bm, ci, (double*)nullptr, n, MaxNaN(), 0.0));
+        tmp_bytes = std::max<size_t>(std::max(b, bm), 1);
         CUDA_CHECK(cudaMalloc(&tmp, tmp_bytes));
         CUDA_CHECK(cudaMalloc(&d_out, 4 * sizeof(double)));
     }
@@ -291,6 +391,13 @@ struct Reducer {
         double h = 0.0;
         CUDA_CHECK(cudaMemcpy(&h, d_out, sizeof(double), cudaMemcpyDeviceToHost));
         return h;
+    }
+    // max over this rank's real points of S into d_out[1] (asynchronous; the caller copies it back)
+    void max_cfl(const double* a, const double* b, const double* c, long long n, double ix, double iy, double iz) {
+        CflSum3 f{a, b, c, NY, NZ, NZC, ix, iy, iz};
+        CflIter it(thrust::counting_iterator<long long>(0), f);
+        size_t bytes = tmp_bytes;
+        CUDA_CHECK(cub::DeviceReduce::Reduce(tmp, bytes, it, d_out + 1, n, MaxNaN(), 0.0));
     }
 };
 static Reducer g_red;
@@ -601,8 +708,90 @@ static void stage1_diag(State& s, StepDiag& d) {
     d.time += MPI_Wtime() - t0;
 }
 
+// CFL maximum and time step (--cfl-mode measure|adaptive), done in RK stage 1.
+enum { LIM_CONV = 0, LIM_VISC = 1, LIM_TEND = 2, LIM_FIXED = 3, LIM_COUNT = 4 };
+static const char* lim_name(int l) {
+    static const char* N[LIM_COUNT] = {"conv", "visc", "tend", "fixed"};
+    return N[l];
+}
+struct CflCtl {
+    bool active = false;            // cfl_mode != off
+    bool adaptive = false;
+    bool timing = false;            // per-step component timings (--step-stats)
+    int impl = RED_FUSED;
+    double C = 0.9, Cv = 2.785, t_end = 0.0, k2max = 0.0, ix = 0.0, iy = 0.0, iz = 0.0;
+    double t = 0.0;                 // start of the current step
+    unsigned long long* d_max = nullptr;    // fused: bit pattern of the local maximum
+    double* h_V[3] = {nullptr, nullptr, nullptr};   // host: pinned copies of the real slabs
+    size_t slab_bytes = 0;
+    cudaEvent_t ev[4];
+    // results of this step
+    double maxS = 0.0, tau_cfl = 0.0;
+    int lim = LIM_FIXED;
+    // timings of this step (ms): stage-1 cross-product kernel, cub kernel or host loop, D2H, Allreduce
+    double xp_ms = 0.0, red_ms = 0.0, d2h_ms = 0.0, ar_ms = 0.0;
+};
+static CflCtl g_cfl;
+
+// After the stage-1 cross product (V_buf still holds u^n in real space): local max -> host -> Allreduce,
+// then tau_cfl and, in adaptive mode, tau. Synchronous.
+static void cfl_reduce(State& s, double& tau) {
+    CflCtl& c = g_cfl;
+    double local = 0.0;
+    c.red_ms = 0.0;
+    if (c.impl == RED_CUB) {
+        if (c.timing) cudaEventRecord(c.ev[2], 0);
+        g_red.max_cfl((double*)gpu_ptr(s.V1_buf), (double*)gpu_ptr(s.V2_buf), (double*)gpu_ptr(s.V3_buf),
+                      s.nr_local, c.ix, c.iy, c.iz);
+        if (c.timing) cudaEventRecord(c.ev[3], 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (c.timing) { float ms = 0.f; cudaEventElapsedTime(&ms, c.ev[2], c.ev[3]); c.red_ms = ms; }
+    }
+    double t0 = MPI_Wtime();
+    if (c.impl == RED_FUSED) {
+        unsigned long long bits = 0;
+        CUDA_CHECK(cudaMemcpy(&bits, c.d_max, sizeof(bits), cudaMemcpyDeviceToHost));
+        memcpy(&local, &bits, sizeof(local));
+    } else if (c.impl == RED_CUB) {
+        CUDA_CHECK(cudaMemcpy(&local, g_red.d_out + 1, sizeof(double), cudaMemcpyDeviceToHost));
+    } else {   // host: whole real slabs (padded rows) to pinned memory, maximum on the CPU
+        CUDA_CHECK(cudaMemcpy(c.h_V[0], gpu_ptr(s.V1_buf), c.slab_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c.h_V[1], gpu_ptr(s.V2_buf), c.slab_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c.h_V[2], gpu_ptr(s.V3_buf), c.slab_bytes, cudaMemcpyDeviceToHost));
+        double t1 = MPI_Wtime();
+        c.d2h_ms = 1e3 * (t1 - t0);
+        const long long rows = (long long)s.nx_local * NY, stride = 2LL * NZC;
+        const double *a = c.h_V[0], *b = c.h_V[1], *d = c.h_V[2];
+        double m = 0.0;
+        for (long long r = 0; r < rows; ++r) {
+            const long long o = r * stride;
+            for (int k = 0; k < NZ; ++k) m = max_nan(m, cfl_sum(a[o + k], b[o + k], d[o + k], c.ix, c.iy, c.iz));
+        }
+        local = m;
+        c.red_ms = 1e3 * (MPI_Wtime() - t1);
+    }
+    double t1 = MPI_Wtime();
+    if (c.impl != RED_HOST) c.d2h_ms = 1e3 * (t1 - t0);
+    // MPI_MAX with a NaN operand is not defined: a local NaN goes in as +inf, so every rank sees inf
+    if (local != local) local = HUGE_VAL;
+    double glob = 0.0;
+    MPI_Allreduce(&local, &glob, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    c.ar_ms = 1e3 * (MPI_Wtime() - t1);
+    c.maxS = glob;
+    c.tau_cfl = (glob > 0.0) ? c.C / glob : HUGE_VAL;     // S = inf -> 0 (caught as a blow-up)
+    if (c.adaptive) {
+        const double dt_v = (g_opt.nu * c.k2max > 0.0) ? c.Cv / (g_opt.nu * c.k2max) : HUGE_VAL;
+        double dt = c.tau_cfl; int lim = LIM_CONV;
+        if (dt_v < dt) { dt = dt_v; lim = LIM_VISC; }
+        if (c.t + dt >= c.t_end) { dt = c.t_end - c.t; lim = LIM_TEND; }
+        tau = dt; c.lim = lim;
+    } else {
+        c.lim = LIM_FIXED;
+    }
+}
+
 static void rk4_stage(cufftHandle plan_r2c, cufftHandle plan_c2r, State& s, double t, int stage,
-                      double tau, StepDiag& diag) {
+                      double& tau, StepDiag& diag) {
     const double inv_N = 1.0/((double)NX*NY*NZ);
     const long long nc = s.nc_local, nr = s.nr_local;
     int gc = (int)((nc + BLOCK - 1) / BLOCK);
@@ -639,12 +828,30 @@ static void rk4_stage(cufftHandle plan_r2c, cufftHandle plan_c2r, State& s, doub
         g_timer.skip();
     }
 
-    kernel_cross_product<<<gr, BLOCK>>>(
-        (double*)gpu_ptr(s.V1_buf), (double*)gpu_ptr(s.V2_buf), (double*)gpu_ptr(s.V3_buf),
-        (double*)gpu_ptr(s.rot1_buf), (double*)gpu_ptr(s.rot2_buf), (double*)gpu_ptr(s.rot3_buf),
-        s.nx_local);
+    const bool cfl1 = (stage == 1 && g_cfl.active);
+    const bool xp_time = (stage == 1 && g_cfl.timing);
+    if (cfl1 && g_cfl.impl == RED_FUSED) CUDA_CHECK(cudaMemsetAsync(g_cfl.d_max, 0, sizeof(unsigned long long), 0));
+    if (xp_time) cudaEventRecord(g_cfl.ev[0], 0);
+    if (cfl1 && g_cfl.impl == RED_FUSED)
+        kernel_cross_product_cfl<<<gr, BLOCK>>>(
+            (double*)gpu_ptr(s.V1_buf), (double*)gpu_ptr(s.V2_buf), (double*)gpu_ptr(s.V3_buf),
+            (double*)gpu_ptr(s.rot1_buf), (double*)gpu_ptr(s.rot2_buf), (double*)gpu_ptr(s.rot3_buf),
+            s.nx_local, g_cfl.ix, g_cfl.iy, g_cfl.iz, g_cfl.d_max);
+    else
+        kernel_cross_product<<<gr, BLOCK>>>(
+            (double*)gpu_ptr(s.V1_buf), (double*)gpu_ptr(s.V2_buf), (double*)gpu_ptr(s.V3_buf),
+            (double*)gpu_ptr(s.rot1_buf), (double*)gpu_ptr(s.rot2_buf), (double*)gpu_ptr(s.rot3_buf),
+            s.nx_local);
+    if (xp_time) cudaEventRecord(g_cfl.ev[1], 0);
     CUDA_CHECK(cudaDeviceSynchronize());
     g_timer.mark(PH_PHYS);
+    if (xp_time) { float ms = 0.f; cudaEventElapsedTime(&ms, g_cfl.ev[0], g_cfl.ev[1]); g_cfl.xp_ms = ms; }
+
+    // CFL maximum: reduction (cub/host), D2H, Allreduce, tau -- charged to no phase
+    if (cfl1) {
+        cfl_reduce(s, tau);
+        g_timer.skip();
+    }
 
     FFT_FORWARD(plan_r2c, s.rot1_buf);
     FFT_FORWARD(plan_r2c, s.rot2_buf);
@@ -706,7 +913,8 @@ static void save_v_orig(State& s) {
     kernel_copy_cplx<<<gc, BLOCK>>>((GCplx*)gpu_ptr(s.V3_buf), s.V3_orig, s.nc_local);
 }
 
-static void rk4_step(cufftHandle plan_r2c, cufftHandle plan_c2r, State& s, double t, double tau,
+// tau: fixed dt on entry; adaptive mode replaces it in stage 1 (stages 2-4 use the new value)
+static void rk4_step(cufftHandle plan_r2c, cufftHandle plan_c2r, State& s, double t, double& tau,
                      StepDiag& diag) {
     save_v_orig(s);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -795,6 +1003,74 @@ static void compute_diagnostics(cufftHandle plan_r2c, cufftHandle plan_c2r,
     kernel_scale_cplx<<<gc, BLOCK>>>((GCplx*)gpu_ptr(s.V3_buf), nc, inv_N);
 }
 
+static double median_of(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    const size_t m = v.size() / 2;
+    std::nth_element(v.begin(), v.begin() + m, v.end());
+    double hi = v[m];
+    if (v.size() % 2) return hi;
+    return 0.5 * (hi + *std::max_element(v.begin(), v.begin() + m));
+}
+static double min_of(const std::vector<double>& v) { return v.empty() ? 0.0 : *std::min_element(v.begin(), v.end()); }
+static double max_over_ranks(double x) { double y = 0.0; MPI_Allreduce(&x, &y, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD); return y; }
+
+// --microbench 1 (bench mode, after the run; the field data are no longer needed):
+//   stage-1 cross-product kernel without / with the fused maximum (incl. the 8-byte clear), alternating,
+//   cub reduction, 8-byte D2H, and MPI_Allreduce of one double right after an MPI_Barrier (no load imbalance).
+static void microbench(State& s) {
+    const int R = 200, RA = 1000;
+    const int gr = (int)((s.nr_local + BLOCK - 1) / BLOCK);
+    std::vector<double> tp, tf, tdf, tc, td;
+    cudaEvent_t a, b, c;
+    CUDA_CHECK(cudaEventCreate(&a)); CUDA_CHECK(cudaEventCreate(&b)); CUDA_CHECK(cudaEventCreate(&c));
+    double* V[3] = {(double*)gpu_ptr(s.V1_buf), (double*)gpu_ptr(s.V2_buf), (double*)gpu_ptr(s.V3_buf)};
+    double* W[3] = {(double*)gpu_ptr(s.rot1_buf), (double*)gpu_ptr(s.rot2_buf), (double*)gpu_ptr(s.rot3_buf)};
+    for (int r = 0; r < R + 10; ++r) {
+        float m1 = 0.f, m2 = 0.f, m3 = 0.f;
+        cudaEventRecord(a, 0);
+        kernel_cross_product<<<gr, BLOCK>>>(V[0], V[1], V[2], W[0], W[1], W[2], s.nx_local);
+        cudaEventRecord(b, 0);
+        CUDA_CHECK(cudaMemsetAsync(g_cfl.d_max, 0, sizeof(unsigned long long), 0));
+        kernel_cross_product_cfl<<<gr, BLOCK>>>(V[0], V[1], V[2], W[0], W[1], W[2], s.nx_local,
+                                                g_cfl.ix, g_cfl.iy, g_cfl.iz, g_cfl.d_max);
+        cudaEventRecord(c, 0);
+        CUDA_CHECK(cudaEventSynchronize(c));
+        cudaEventElapsedTime(&m1, a, b); cudaEventElapsedTime(&m2, b, c);
+        cudaEventRecord(a, 0);
+        g_red.max_cfl(V[0], V[1], V[2], s.nr_local, g_cfl.ix, g_cfl.iy, g_cfl.iz);
+        cudaEventRecord(b, 0);
+        CUDA_CHECK(cudaEventSynchronize(b));
+        cudaEventElapsedTime(&m3, a, b);
+        unsigned long long bits = 0;
+        double t0 = MPI_Wtime();
+        CUDA_CHECK(cudaMemcpy(&bits, g_cfl.d_max, sizeof(bits), cudaMemcpyDeviceToHost));
+        double t1 = MPI_Wtime();
+        if (r < 10) continue;     // warm-up
+        tp.push_back(m1); tf.push_back(m2); tdf.push_back(m2 - m1); tc.push_back(m3); td.push_back(1e6 * (t1 - t0));
+    }
+    CUDA_CHECK(cudaEventDestroy(a)); CUDA_CHECK(cudaEventDestroy(b)); CUDA_CHECK(cudaEventDestroy(c));
+    std::vector<double> tar;
+    double x = (double)s.rank, y = 0.0;
+    for (int r = 0; r < RA + 10; ++r) {
+        MPI_Barrier(MPI_COMM_WORLD);
+        double t0 = MPI_Wtime();
+        MPI_Allreduce(&x, &y, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double t1 = MPI_Wtime();
+        if (r >= 10) tar.push_back(1e6 * (t1 - t0));
+    }
+    const double plain = max_over_ranks(median_of(tp)), fused = max_over_ranks(median_of(tf));
+    const double extra = max_over_ranks(median_of(tdf)), cubm = max_over_ranks(median_of(tc));
+    const double d2h = max_over_ranks(median_of(td));
+    const double ar_med = max_over_ranks(median_of(tar)), ar_min = -max_over_ranks(-min_of(tar));
+    if (s.rank == 0) {
+        printf("CFL_MICRO reps=%d allreduce_reps=%d xp_plain_ms=%.6f xp_fused_ms=%.6f fused_extra_ms=%.6f "
+               "cub_ms=%.6f d2h8_us=%.3f allreduce_pure_us=%.3f allreduce_pure_min_us=%.3f   "
+               "(medians, max over ranks; fused includes the 8-byte clear; extra = median of paired differences)\n",
+               R, RA, plain, fused, extra, cubm, d2h, ar_med, ar_min);
+        fflush(stdout);
+    }
+}
+
 // =============================================================================
 // Option parsing: "--name value" / "--name=value" for the names below are taken out of argv;
 // everything else goes on to the positional / nsmode tail parsing unchanged.
@@ -840,11 +1116,36 @@ static std::vector<char*> parse_options(int argc, char** argv, std::string& err)
         } else if (take_opt(argc, argv, i, "--print-every", v)) {
             if (!parse_long(v, g_opt.print_every, 0)) err += "--print-every '" + v + "' (integer >= 0); ";
             g_opt.ext_out = true;
+        } else if (take_opt(argc, argv, i, "--cfl-mode", v)) {
+            if (v == "off") g_opt.cfl_mode = CFL_OFF; else if (v == "measure") g_opt.cfl_mode = CFL_MEASURE;
+            else if (v == "adaptive") g_opt.cfl_mode = CFL_ADAPTIVE;
+            else err += "--cfl-mode '" + v + "' (off|measure|adaptive); ";
+        } else if (take_opt(argc, argv, i, "--reduce-impl", v)) {
+            if (v == "fused") g_opt.red = RED_FUSED; else if (v == "cub") g_opt.red = RED_CUB;
+            else if (v == "host") g_opt.red = RED_HOST;
+            else err += "--reduce-impl '" + v + "' (fused|cub|host); ";
+        } else if (take_opt(argc, argv, i, "--cfl-visc", v)) {
+            if (!parse_double(v, g_opt.Cv, true)) err += "--cfl-visc '" + v + "' (positive number); ";
+        } else if (take_opt(argc, argv, i, "--cfl", v)) {
+            if (!parse_double(v, g_opt.C, true)) err += "--cfl '" + v + "' (positive number); ";
+        } else if (take_opt(argc, argv, i, "--t-end", v)) {
+            if (!parse_double(v, g_opt.t_end, true)) err += "--t-end '" + v + "' (positive number); ";
+            g_opt.t_end_given = true;
+        } else if (take_opt(argc, argv, i, "--warmup", v)) {
+            if (!parse_long(v, g_opt.warmup, 0)) err += "--warmup '" + v + "' (integer >= 0); ";
+        } else if (take_opt(argc, argv, i, "--step-stats", v)) {
+            if (v == "0" || v == "1") g_opt.step_stats = (v == "1"); else err += "--step-stats '" + v + "' (0|1); ";
+        } else if (take_opt(argc, argv, i, "--microbench", v)) {
+            if (v == "0" || v == "1") g_opt.microbench = (v == "1"); else err += "--microbench '" + v + "' (0|1); ";
         } else {
             rest.push_back(argv[i]);
         }
     }
     if (g_opt.ic == IC_TG && !nu_given) g_opt.nu = 1.0 / 1600.0;
+    if (g_opt.cfl_mode == CFL_ADAPTIVE && !g_opt.t_end_given) err += "--cfl-mode adaptive needs --t-end; ";
+    if (g_opt.cfl_mode != CFL_ADAPTIVE && g_opt.t_end_given) err += "--t-end needs --cfl-mode adaptive; ";
+    if (g_opt.cfl_mode == CFL_ADAPTIVE && g_opt.red == RED_HOST) err += "--reduce-impl host is for --cfl-mode measure only; ";
+    if (g_opt.cfl_mode != CFL_OFF) g_opt.step_stats = true;
     return rest;
 }
 
@@ -891,6 +1192,10 @@ int main(int argc, char** argv) {
         if (s.rank == 0) fprintf(stderr, "Error: --ic tg has no analytic solution; use bench mode (f = 0)\n");
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
+    if (g_opt.microbench && mode != nsmode::MODE_BENCH) {
+        if (s.rank == 0) fprintf(stderr, "Error: --microbench 1 runs in bench mode only\n");
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
     NX = atoi(argv[1]); NY = atoi(argv[2]); NZ = atoi(argv[3]);
     TAU = atof(argv[4]); NT_RUN = atoi(argv[5]);
     NZC = NZ/2 + 1;
@@ -929,9 +1234,14 @@ int main(int argc, char** argv) {
         printf("Grid: %d x %d x %d, dt=%.2e, steps=%d, mode=%s%s\n", NX, NY, NZ, TAU, NT_RUN,
                nsmode::mode_name(mode),
                mode == nsmode::MODE_BENCH ? " (f = 0, 36 FFT/step)" : " (analytic f, 48 FFT/step)");
-    if (s.rank == 0 && g_opt.ext_out)
-        printf("GPU_CONFIG nyquist=%s ic=%s nu=%.10e print_every=%ld\n",
-               g_opt.nyq0 ? "zero" : "keep", g_opt.ic == IC_TG ? "tg" : "poly", g_opt.nu, g_opt.print_every);
+    if (s.rank == 0 && (g_opt.ext_out || g_opt.cfl_mode != CFL_OFF || g_opt.step_stats))
+        printf("GPU_CONFIG nyquist=%s ic=%s nu=%.10e print_every=%ld cfl_mode=%s reduce_impl=%s cfl=%.4f "
+               "cfl_visc=%.4f t_end=%.6f warmup=%ld step_stats=%d microbench=%d\n",
+               g_opt.nyq0 ? "zero" : "keep", g_opt.ic == IC_TG ? "tg" : "poly", g_opt.nu, g_opt.print_every,
+               cfl_mode_name(g_opt.cfl_mode), red_name(g_opt.red), g_opt.C, g_opt.Cv, g_opt.t_end,
+               g_opt.warmup, g_opt.step_stats ? 1 : 0, g_opt.microbench ? 1 : 0);
+    if (s.rank == 0 && g_opt.cfl_mode == CFL_ADAPTIVE)
+        printf("  adaptive: argv dt (%.3e) unused; NSTEPS (%d) = step cap\n", TAU, NT_RUN);
 
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, s.gpu));
@@ -954,6 +1264,28 @@ int main(int argc, char** argv) {
     fflush(stdout);
     MPI_Barrier(MPI_COMM_WORLD);
     if (s.rank == 0) cout << "============================================================\n" << flush;
+
+    // Memory estimate before anything is allocated (the cuFFT work area is known only after planning)
+    {
+        const double GB = 1024.0*1024.0*1024.0;
+        const double buf = (double)s.nx_local * NY * 2.0 * NZC * sizeof(double);   // one INPLACE buffer
+        const int n_buf = g_with_force ? 9 : 6, n_plain = 9;
+        size_t mem_free = 0, mem_total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&mem_free, &mem_total));
+        double fr[2] = {(double)mem_free, (double)mem_total}, frmin[2];
+        MPI_Allreduce(fr, frmin, 2, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        const bool host = g_opt.cfl_mode != CFL_OFF && g_opt.red == RED_HOST;
+        const char* nss = getenv("NVSHMEM_SYMMETRIC_SIZE");
+        if (s.rank == 0) {
+            printf("MEM_ESTIMATE per GPU: %d full-size arrays x %.3f GB = %.3f GB (+ cuFFT work area, CUDA/NVSHMEM context); "
+                   "NVSHMEM heap needs >= %.3f GB for the %d cuFFT buffers + work area (NVSHMEM_SYMMETRIC_SIZE=%s); "
+                   "free %.3f GB of %.3f GB (min over ranks)%s\n",
+                   n_buf + n_plain, buf/GB, (n_buf + n_plain)*buf/GB, n_buf*buf/GB, n_buf, nss ? nss : "unset",
+                   frmin[0]/GB, frmin[1]/GB, host ? "" : "");
+            if (host) printf("MEM_ESTIMATE host (pinned, --reduce-impl host): 3 x %.3f GB per rank\n", buf/GB);
+            fflush(stdout);
+        }
+    }
 
     cufftHandle plan_r2c, plan_c2r;
     CUFFT_CHECK(cufftCreate(&plan_r2c));
@@ -1063,39 +1395,110 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaDeviceSynchronize());
     g_red.init(s.nr_local);
 
+    // CFL setup (as the CPU solver: 1/h_i with h = 2pi/N; k2max over 0..N/2 in each direction)
+    g_cfl.active = g_opt.cfl_mode != CFL_OFF;
+    g_cfl.adaptive = g_opt.cfl_mode == CFL_ADAPTIVE;
+    g_cfl.timing = g_opt.step_stats;
+    g_cfl.impl = g_opt.red;
+    g_cfl.C = g_opt.C; g_cfl.Cv = g_opt.Cv; g_cfl.t_end = g_opt.t_end;
+    g_cfl.ix = 1.0 / DX; g_cfl.iy = 1.0 / DY; g_cfl.iz = 1.0 / DZ;
+    g_cfl.k2max = (double)((NX/2)*(NX/2) + (NY/2)*(NY/2) + (NZ/2)*(NZ/2));
+    g_cfl.slab_bytes = (size_t)s.nx_local * NY * 2 * NZC * sizeof(double);
+    for (int i = 0; i < 4; ++i) CUDA_CHECK(cudaEventCreate(&g_cfl.ev[i]));
+    CUDA_CHECK(cudaMalloc(&g_cfl.d_max, sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMemset(g_cfl.d_max, 0, sizeof(unsigned long long)));
+    if (g_cfl.active && g_cfl.impl == RED_HOST)
+        for (int i = 0; i < 3; ++i) CUDA_CHECK(cudaMallocHost(&g_cfl.h_V[i], g_cfl.slab_bytes));
+    if (s.rank == 0 && g_cfl.adaptive)
+        printf("  adaptive: C=%.4f Cv=%.4f nu=%.6e k2max=%.0f dt_visc=%.6e t_end=%.6f\n", g_cfl.C, g_cfl.Cv,
+               g_opt.nu, g_cfl.k2max, g_opt.nu > 0 ? g_cfl.Cv / (g_opt.nu * g_cfl.k2max) : HUGE_VAL, g_cfl.t_end);
+
     g_timer.init();
     double t_wall = 0.0, diag_wall = 0.0;
     const long pe = g_opt.print_every;
+    const bool adaptive = g_cfl.adaptive;
     if (s.rank == 0 && pe > 0)
-        printf("DT_HEADER step t tau E eps   (E = 0.5<|u|^2>, eps = nu<|w|^2>, at the start of the step)\n");
-    for (int it = 0; it < NT_RUN; ++it) {
-        double t_cur = it * TAU;
+        printf("DT_HEADER step t tau maxS tau_cfl E eps lim   (maxS = max sum|v_i|/h_i, E = 0.5<|u|^2>, "
+               "eps = nu<|w|^2>, all at the start of the step; '-' = not computed)\n");
+    // per-step records of the timed steps: step time (max over ranks, s) and this rank's components (ms)
+    std::vector<double> rec_step, rec_xp, rec_red, rec_d2h, rec_ar;
+    long steps_done = 0, timed = 0;
+    bool blowup = false, cap_hit = false;
+    double dt_min = HUGE_VAL, dt_big = 0.0, tau_cfl_min = HUGE_VAL;
+    long lim_count[LIM_COUNT] = {0, 0, 0, 0};
+    g_cfl.t = 0.0;
+    for (int it = 0; adaptive || it < NT_RUN; ++it) {
+        if (adaptive) {
+            if (!(g_cfl.t < g_cfl.t_end)) break;
+            if (it >= NT_RUN) { cap_hit = true; break; }
+        }
+        double t_cur = adaptive ? g_cfl.t : it * TAU;
+        double tau_step = TAU;                 // adaptive: replaced in stage 1
         StepDiag diag;
-        diag.want = pe > 0 && (it % pe == 0 || it == NT_RUN - 1);
+        diag.want = pe > 0 && (it % pe == 0 || (!adaptive && it == NT_RUN - 1));
         MPI_Barrier(MPI_COMM_WORLD);
+        CUDA_CHECK(cudaDeviceSynchronize());
         double t0 = MPI_Wtime();
         g_timer.start();
-        rk4_step(plan_r2c, plan_c2r, s, t_cur, TAU, diag);
+        rk4_step(plan_r2c, plan_c2r, s, t_cur, tau_step, diag);
         CUDA_CHECK(cudaDeviceSynchronize());
         g_timer.collect();
         MPI_Barrier(MPI_COMM_WORLD);
         // the stage-1 diagnostic is not part of the step (max over ranks of step - diag)
         double dt_step = MPI_Wtime() - t0 - diag.time, dt_max = 0.0;
         MPI_Allreduce(&dt_step, &dt_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        t_wall += dt_max;
+        ++steps_done;
+        if (it >= g_opt.warmup) {
+            t_wall += dt_max;
+            ++timed;
+            if (g_opt.step_stats) {
+                rec_step.push_back(dt_max);
+                rec_xp.push_back(g_cfl.xp_ms);
+                if (g_cfl.active) {
+                    rec_red.push_back(g_cfl.red_ms); rec_d2h.push_back(g_cfl.d2h_ms); rec_ar.push_back(g_cfl.ar_ms);
+                }
+            }
+        }
         diag_wall += diag.time;
-        if (diag.want && s.rank == 0) {
-            printf("DT %d %.15e %.10e %.15e %.15e\n", it, t_cur, TAU, diag.E, diag.eps);
+        const int lim = adaptive ? g_cfl.lim : LIM_FIXED;
+        lim_count[lim]++;
+        if (adaptive) {
+            if (lim != LIM_TEND && tau_step < dt_min) dt_min = tau_step;   // without the cut last step
+            if (tau_step > dt_big) dt_big = tau_step;
+        }
+        if (g_cfl.active && g_cfl.tau_cfl < tau_cfl_min) tau_cfl_min = g_cfl.tau_cfl;
+        // blow-up: S not finite (NaN enters the Allreduce as inf), or a non-positive adaptive step;
+        // the values are global, so every rank stops at the same step
+        if (g_cfl.active && (!std::isfinite(g_cfl.maxS) || !(tau_step > 0.0))) {
+            blowup = true;
+            if (s.rank == 0) {
+                printf("BLOWUP step=%d t=%.10e tau=%.6e maxS=%.6e\n", it, t_cur, tau_step, g_cfl.maxS);
+                fflush(stdout);
+            }
+            break;
+        }
+        if (s.rank == 0 && pe > 0 && (diag.want || (adaptive && lim == LIM_TEND))) {
+            char mx[32] = "-", tc[32] = "-", e[32] = "-", w[32] = "-";
+            if (g_cfl.active) { snprintf(mx, sizeof mx, "%.16e", g_cfl.maxS); snprintf(tc, sizeof tc, "%.16e", g_cfl.tau_cfl); }
+            if (diag.want) { snprintf(e, sizeof e, "%.15e", diag.E); snprintf(w, sizeof w, "%.15e", diag.eps); }
+            printf("DT %d %.15e %.15e %s %s %s %s %s\n", it, t_cur, tau_step, mx, tc, e, w, lim_name(lim));
             fflush(stdout);
         }
+        if (adaptive) g_cfl.t = (lim == LIM_TEND) ? g_cfl.t_end : g_cfl.t + tau_step;
     }
+    if (cap_hit && s.rank == 0) {
+        fprintf(stderr, "Error: NSTEPS cap (%d) reached at t=%.6e < t_end=%.6e\n", NT_RUN, g_cfl.t, g_cfl.t_end);
+        printf("GPU_CFL_CAP_HIT steps=%ld t=%.10e t_end=%.10e\n", steps_done, g_cfl.t, g_cfl.t_end);
+    }
+    // default (fixed, no warm-up, no blow-up): the same step count as before
+    const long nsteps_rep = timed;
     double phase_max[nsmode::PH_COUNT];
     nsmode::reduce_phases_max(g_timer.acc, phase_max);
     g_timer.destroy();
 
     // Diagnostics (not timed).
     {
-        double t_final = NT_RUN * TAU;
+        double t_final = adaptive ? g_cfl.t : steps_done * TAU;
         double L2_or_E, max_div;
         const bool verify = (mode == nsmode::MODE_VERIFY);
         // FINAL leaves spectral V bitwise unchanged, so compute_diagnostics is unaffected
@@ -1122,16 +1525,53 @@ int main(int argc, char** argv) {
 
     if (s.rank == 0) {
         cout << "============================================================\n";
-        cout << "  Total steps:     " << NT_RUN << "\n";
+        cout << "  Total steps:     " << nsteps_rep << "\n";
+        if (g_opt.warmup > 0)
+            cout << "  (plus " << steps_done - nsteps_rep << " warm-up steps, not timed)\n";
         cout << "  Total wall time: " << fixed << setprecision(4) << t_wall << " s\n";
-        cout << "  Avg per step:    " << t_wall / NT_RUN << " s\n" << flush;
-        nsmode::print_phase_summary(phase_max, t_wall, NT_RUN, mode);
+        cout << "  Avg per step:    " << t_wall / (nsteps_rep > 0 ? nsteps_rep : 1) << " s\n" << flush;
+        nsmode::print_phase_summary(phase_max, t_wall, nsteps_rep > 0 ? nsteps_rep : 1, mode);
         if (pe > 0)
             printf("  Stage-1 E/eps diagnostic (--print-every %ld): %.6f s on rank 0, not in the times above\n",
                    pe, diag_wall);
         cout << "============================================================\n" << flush;
     }
 
+    // CFL statistics (collective)
+    if (g_opt.step_stats) {
+        int is_leader = (s.local_rank == 0) ? 1 : 0, n_nodes = 0;
+        MPI_Allreduce(&is_leader, &n_nodes, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        const double step_med = median_of(rec_step), step_min = min_of(rec_step);
+        const double xp = max_over_ranks(median_of(rec_xp));
+        const double red = max_over_ranks(median_of(rec_red)), d2h = max_over_ranks(median_of(rec_d2h));
+        const double ar = max_over_ranks(median_of(rec_ar));
+        const double ar_max = max_over_ranks(rec_ar.empty() ? 0.0 : *std::max_element(rec_ar.begin(), rec_ar.end()));
+        if (s.rank == 0) {
+            printf("CFL_STATS cfl_mode=%s impl=%s grid=%d gpus=%d nodes=%d steps=%ld timed=%ld warmup=%ld "
+                   "step_med_s=%.6e step_min_s=%.6e step_mean_s=%.6e xp1_med_ms=%.6f reduce_med_ms=%.6f "
+                   "d2h_med_ms=%.6f allreduce_med_ms=%.6f allreduce_max_ms=%.6f tau_cfl_min=%.6e\n",
+                   cfl_mode_name(g_opt.cfl_mode), g_cfl.active ? red_name(g_cfl.impl) : "-", NX, s.nprocs, n_nodes,
+                   steps_done, timed, g_opt.warmup, step_med, step_min, timed > 0 ? t_wall / timed : 0.0,
+                   xp, red, d2h, ar, ar_max, g_cfl.active ? tau_cfl_min : 0.0);
+            printf("  (component medians are per rank, then the maximum over ranks; xp1 = stage-1 cross-product kernel; "
+                   "reduce = cub kernel or host loop; d2h = 8 bytes or, host, the 3 slabs)\n");
+            fflush(stdout);
+        }
+    }
+    if (s.rank == 0 && (adaptive || blowup)) {
+        printf("GPU_CFL_SUMMARY cfl_mode=%s cfl=%.4f cfl_visc=%.4f steps=%ld t_end=%.15e dt_min=%.10e dt_maxused=%.10e "
+               "wall=%.6f lim_conv=%ld lim_visc=%ld lim_tend=%ld lim_fixed=%ld blowup=%d cap_hit=%d\n",
+               cfl_mode_name(g_opt.cfl_mode), g_cfl.C, g_cfl.Cv, steps_done, adaptive ? g_cfl.t : steps_done * TAU,
+               adaptive ? (dt_min < HUGE_VAL ? dt_min : dt_big) : TAU, adaptive ? dt_big : TAU, t_wall,
+               lim_count[LIM_CONV], lim_count[LIM_VISC], lim_count[LIM_TEND], lim_count[LIM_FIXED],
+               blowup ? 1 : 0, cap_hit ? 1 : 0);
+        fflush(stdout);
+    }
+    if (g_opt.microbench) microbench(s);
+
+    for (int i = 0; i < 4; ++i) cudaEventDestroy(g_cfl.ev[i]);
+    cudaFree(g_cfl.d_max);
+    for (int i = 0; i < 3; ++i) if (g_cfl.h_V[i]) cudaFreeHost(g_cfl.h_V[i]);
     g_red.destroy();
     free_state(s);
     // Must precede cufftDestroy, which may finalize NVSHMEM.
@@ -1139,5 +1579,5 @@ int main(int argc, char** argv) {
     CUFFT_CHECK(cufftDestroy(plan_r2c));
     CUFFT_CHECK(cufftDestroy(plan_c2r));
     MPI_Finalize();
-    return 0;
+    return (blowup || cap_hit) ? 2 : 0;   // never the case in a default (fixed-step) run
 }
