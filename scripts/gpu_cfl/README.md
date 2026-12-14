@@ -4,6 +4,9 @@
 `--cfl-mode`、`--reduce-impl`、`--cfl`、`--cfl-visc`、`--t-end`、`--warmup`、`--step-stats`、`--microbench`）。
 超算上的操作步骤见 `docs/cluster_runbook.md`，本地环境见 `docs/local_dev_env.md`。
 
+**粘性界的系数 `--cfl-visc`（默认 1.0）。** 自适应步长取 τ = min(C / max Σ|v_i|/h_i, Cv/(ν·|k|²max), T − t)。
+2.785 是 RK4 在负实轴上的理论稳定界；代码取 Cv = 1.0 作为保守的安全系数，与 CPU 版 `NS_CFL_VISC` 的默认值一致。
+
 | 文件 | 内容 |
 |---|---|
 | `build_cufftmp_cfl.sh` | 在容器里编译 `ns_cufftmp_cfl` 到 `/work/build/bin_gpu_new`（参数同 `scripts/compile_all.sh` 的 cuFFTMp 一行） |

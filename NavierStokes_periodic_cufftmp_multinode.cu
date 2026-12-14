@@ -36,8 +36,8 @@
 //                  difference is the pure cost of the maximum.
 //        adaptive: tau_n = min(C/S, Cv/(nu*k2max), T_END - t_n) (k2max = (NX/2)^2+(NY/2)^2+(NZ/2)^2,
 //                  as the CPU solver); the last step lands on T_END; NSTEPS is a step cap; argv dt unused.
-//   --cfl <C> (0.9)   --cfl-visc <Cv> (2.785, the RK4 real-axis bound; the CPU solver's default
-//                  NS_CFL_VISC is 1.0, pass --cfl-visc 1.0 to match its runs)   --t-end <T> (adaptive only)
+//   --cfl <C> (0.9)   --cfl-visc <Cv> (1.0, as NS_CFL_VISC of the CPU solver: 2.785 is the RK4 stability
+//                  bound on the negative real axis, 1.0 a conservative safety factor)   --t-end <T> (adaptive only)
 //   --reduce-impl fused|cub|host (default fused)
 //        fused: the stage-1 cross-product kernel also reduces S (warp shuffles, one atomicMax per block
 //               on the bit pattern: non-negative doubles order like their bits); cleared every step.
@@ -109,7 +109,7 @@ struct Opts {
     int  cfl_mode = CFL_OFF;  // --cfl-mode
     int  red = RED_FUSED;     // --reduce-impl
     double C = 0.9;           // --cfl
-    double Cv = 2.785;        // --cfl-visc
+    double Cv = 1.0;          // --cfl-visc (RK4 real-axis bound 2.785; 1.0 as the CPU solver)
     double t_end = 0.0;       // --t-end
     bool t_end_given = false;
     long warmup = 0;          // --warmup
@@ -719,7 +719,7 @@ struct CflCtl {
     bool adaptive = false;
     bool timing = false;            // per-step component timings (--step-stats)
     int impl = RED_FUSED;
-    double C = 0.9, Cv = 2.785, t_end = 0.0, k2max = 0.0, ix = 0.0, iy = 0.0, iz = 0.0;
+    double C = 0.9, Cv = 1.0, t_end = 0.0, k2max = 0.0, ix = 0.0, iy = 0.0, iz = 0.0;
     double t = 0.0;                 // start of the current step
     unsigned long long* d_max = nullptr;    // fused: bit pattern of the local maximum
     double* h_V[3] = {nullptr, nullptr, nullptr};   // host: pinned copies of the real slabs
