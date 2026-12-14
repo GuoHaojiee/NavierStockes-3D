@@ -1,0 +1,61 @@
+============================================================
+  Navier-Stokes Solver - FFTW MPI Version (1D Slab)
+============================================================
+Grid: 64 x 64 x 64, dt=1.000000e-02, steps=1000
+Domain: [0, 2π]³
+MPI processes: 1
+OpenMP threads/process: 4
+Threads (runtime): omp_get_max_threads()=4 omp_get_num_threads(in parallel)=4
+FFTW planner threads: 4  (main-thread CPU affinity: 12 CPUs)
+Run mode: bench  (f = 0, 36 FFT/step)
+decomposition: slab   process grid: 1x1 (x slabs; FFTW MPI is slab only, NS_DECOMP ignored)   NS_DECOMP=auto (unset)
+DTCFL_CONFIG dt_mode=fixed ic=tg nyq0=1 nu=6.2500000000e-04 cfl=0.5000 cfl_visc=1.0000 dt_max=0.000000e+00 t_end=0.000000 dt_print=50 k2max=3072 dt_visc=5.208333e-01
+============================================================
+Memory report (per process):
+  Full-size arrays: 15 complex of 0.002 GB, 6 real of 0.002 GB
+FFTW planner flag: FFTW_ESTIMATE (NS_FFTW_PLAN)
+Initializing FFTW plans...
+FFTW planning time: 6.322930e-04 s
+Setting initial conditions...
+Projecting initial condition to divergence-free space...
+DT_HEADER step t dt umax E eps Ceff lim   (E = 0.5<|u|^2>, eps = nu<|w|^2>, at the start of the step)
+DT 0 0.0000000000e+00 1.000000e-02 1.000000e+00 1.2500000000e-01 4.6875000000e-04 0.1019 fixed
+DT 50 5.0000000000e-01 1.000000e-02 9.875166e-01 1.2476379496e-01 4.8024432703e-04 0.1008 fixed
+DT 100 1.0000000000e+00 1.000000e-02 9.600846e-01 1.2451526737e-01 5.1881870045e-04 0.0996 fixed
+DT 150 1.5000000000e+00 1.000000e-02 9.363917e-01 1.2423936414e-01 5.9118113310e-04 0.1020 fixed
+DT 200 2.0000000000e+00 1.000000e-02 9.321727e-01 1.2391676549e-01 7.0756427985e-04 0.1099 fixed
+DT 250 2.5000000000e+00 1.000000e-02 9.382973e-01 1.2352227159e-01 8.8125827498e-04 0.1214 fixed
+DT 300 3.0000000000e+00 1.000000e-02 9.430321e-01 1.2302290532e-01 1.1311419417e-03 0.1311 fixed
+DT 350 3.5000000000e+00 1.000000e-02 9.545471e-01 1.2237178090e-01 1.5004001430e-03 0.1356 fixed
+DT 400 4.0000000000e+00 1.000000e-02 9.898313e-01 1.2147396154e-01 2.1701833465e-03 0.1532 fixed
+DT 450 4.5000000000e+00 1.000000e-02 1.161540e+00 1.2009767306e-01 3.4520173969e-03 0.1847 fixed
+DT 500 5.0000000000e+00 1.000000e-02 1.257556e+00 1.1782274354e-01 6.0547900851e-03 0.1941 fixed
+DT 550 5.5000000000e+00 1.000000e-02 1.185799e+00 1.1409564016e-01 8.9345673862e-03 0.1806 fixed
+DT 600 6.0000000000e+00 1.000000e-02 1.106187e+00 1.0866533730e-01 1.2562669508e-02 0.1768 fixed
+DT 650 6.5000000000e+00 1.000000e-02 1.056520e+00 1.0132662241e-01 1.6690185987e-02 0.1742 fixed
+DT 700 7.0000000000e+00 1.000000e-02 1.053336e+00 9.2570609966e-02 1.7766115422e-02 0.1698 fixed
+DT 750 7.5000000000e+00 1.000000e-02 1.285222e+00 8.3792982958e-02 1.6810502896e-02 0.1466 fixed
+DT 800 8.0000000000e+00 1.000000e-02 9.611270e-01 7.5607773438e-02 1.5463084567e-02 0.1641 fixed
+DT 850 8.5000000000e+00 1.000000e-02 9.867468e-01 6.8479457721e-02 1.3380823550e-02 0.1592 fixed
+DT 900 9.0000000000e+00 1.000000e-02 9.650779e-01 6.2269448928e-02 1.1490647474e-02 0.1267 fixed
+DT 950 9.5000000000e+00 1.000000e-02 9.706863e-01 5.6823251846e-02 9.9779608372e-03 0.1270 fixed
+FINAL t=1.0000000000e+01 E=5.232086186978e-02 eps=8.167937242907e-03 umax=7.0856300387e-01 maxS=1.0447275795e+01
+  Kinetic energy 0.5*sum|v|^2 (t=10.000000): 1.3715600014e+04
+  max|div V| (t=10.000000): 2.3457e-16
+============================================================
+  Timing Summary
+------------------------------------------------------------
+  Total steps:     1000
+  Total wall time: 33.0421 s
+  Avg per step:    0.0330 s
+  Phase breakdown (avg per step, max over ranks):
+    FFT (incl. transpose/comm): 0.019604 s
+    Spectral pointwise:         0.012750 s
+    Physical pointwise:         0.000680 s
+    Forcing f (fill+3 FFT):     0.000000 s
+    Sum of phases:              0.033034 s
+    Total (wall, per step):     0.033042 s
+    FFTs per step:              36
+  Scan (max/E/eps + Allreduce, stage 1): 0.004469 s total, 4.469e-06 s/step (not in the phases above)
+DTCFL_SUMMARY dt_mode=fixed cfl=0.5000 steps=1000 rhs_calls=4000 ffts=36000 t_end=1.0000000000e+01 dt_min=1.0000000000e-02 dt_maxused=1.0000000000e-02 scan_time=0.004469 wall=33.042130 lim_conv=0 lim_visc=0 lim_dtmax=0 lim_tend=0 blowup=0 cap_hit=0
+============================================================
